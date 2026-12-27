@@ -36,6 +36,8 @@ Built with FASTAPI, It analyzes the object in the image and return what is this 
 - Snyk: the repository is imported into Snyk (dependencies, Dockerfile, code analysis) and scanned from its dashboard as a second opinion. Pull request checks from Snyk are not enabled.
 - 既知の脆弱性の除外: Pillow 13.0.0 の勧告 GHSA-rr9w-vmjp-9cg9(`ImageMath` の整数除算でクラッシュ。細工したTIFFで再現)は、修正版が未公開のため、`--ignore-vuln` で除外しています。このアプリは `Image.open` と `resize` だけを使い、`ImageMath` は使わず、アップロードもJPEG/PNG/WebPに限定しているため、到達しません。修正版が公開されたら、除外を外します。
 - Known advisory ignored: Pillow 13.0.0 advisory GHSA-rr9w-vmjp-9cg9 (`ImageMath` integer division crash, reproducible with a crafted TIFF) is excluded with `--ignore-vuln` because no fixed release exists yet. The app only uses `Image.open` and `resize`, never `ImageMath`, and accepts only JPEG/PNG/WebP uploads, so the code path is not reachable. The exclusion will be removed once a fixed release is published.
+- 入力検証とエラー処理: アップロードは `Content-Type` ではなく、ファイルの中身(JPEG/PNG/WebP、5,000万ピクセル以内)で検証します。クライアントへのエラー応答は固定の文言にし、AWSのエラーやモデルの出力(画像から読み取った文字を含みうる)は、返さず、ログにも出しません。
+- Input validation and error handling: uploads are validated by file content (JPEG/PNG/WebP, up to 50M pixels), not by `Content-Type`. Error responses to clients use fixed messages, and AWS errors and model output (which can contain text read from the image) are neither returned nor logged.
 
 ## Getting Started
 
