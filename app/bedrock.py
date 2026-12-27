@@ -5,11 +5,14 @@ import json
 from dotenv import load_dotenv
 from pathlib import Path
 from PIL import Image
+from pydantic import ValidationError
 import io
 
 from app.schemas import ImageAnalysisResult
 
-MAX_DIMENSION = 8000  # Bedrock limit
+MAX_DIMENSION = 8000  # Bedrock limit (longest side, in pixels)
+MAX_PIXELS = 50_000_000  # reject huge images before decoding (decompression bombs); Pillow's own limit is ~89M
+ALLOWED_FORMATS = {"JPEG": "jpeg", "PNG": "png", "WEBP": "webp"}  # Pillow format name -> Bedrock format
 TARGET_MAX_DIMENSION = 1568  # Claude's recommended max (balance of image recognition accuracy and cost)
 MAX_ATTEMPTS = 2  # 1 retry when the model output fails JSON parsing / validation
 
@@ -17,6 +20,30 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
+
+class InvalidImageError(ValueError):
+    """The uploaded bytes are not a supported, reasonably sized image. The message is safe to show to clients."""
+
+
+def validate_image(image_data: bytes) -> str:
+    """Check the file by its content (not the client-supplied Content-Type) and return its Bedrock format.
+
+    Image.open only reads the header, so the size checks happen before any pixel data is decoded.
+    """
+    try:
+        img = Image.open(io.BytesIO(image_data))
+    except Exception:  # unidentified image, decompression bomb, truncated header, ...
+        raise InvalidImageError("File content is not a supported image (JPEG, PNG or WebP).") from None
+
+    image_format = ALLOWED_FORMATS.get(img.format)
+    if image_format is None:
+        raise InvalidImageError("File content is not a supported image (JPEG, PNG or WebP).")
+
+    width, height = img.size
+    if max(width, height) > MAX_DIMENSION or width * height > MAX_PIXELS:
+        raise InvalidImageError("Image dimensions are too large.")
+    return image_format
+
 
 def resize_image_if_needed(image_data: bytes, image_format: str) -> bytes:
     """Resize the image if it exceeds Bedrock's limit or is otherwise too large"""
@@ -53,15 +80,24 @@ def clean_response_text(response_text: str) -> str:
     return clean_text.strip()
 
 def parse_and_validate_response(response_text: str) -> ImageAnalysisResult:
+    # The model output can contain text read from the image (names, serial numbers, ...):
+    # never put it in logs or error messages, only its length and the failing field names.
     try:
         data = json.loads(response_text.strip())
         return ImageAnalysisResult(**data)
     except json.JSONDecodeError:
-        logger.error(f"Invalid JSON response: {response_text}")
-        raise ValueError("Bedrock returned invalid JSON")
+        logger.error(f"Invalid JSON response (length {len(response_text)})")
+        raise ValueError("Bedrock returned invalid JSON") from None
+    except ValidationError as e:
+        problems = "; ".join(
+            f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}"
+            for err in e.errors(include_input=False, include_url=False)
+        )
+        logger.error(f"Validation error: {problems}")
+        raise ValueError(f"Response validation failed: {problems}") from None
     except Exception as e:
-        logger.error(f"Validation error: {e}")
-        raise ValueError(f"Response validation failed: {str(e)}")
+        logger.error(f"Validation error: {type(e).__name__}")
+        raise ValueError("Response validation failed") from None
 
 
 def add_usage(total: dict, response: dict) -> None:
@@ -83,8 +119,12 @@ def log_usage(model_id: str, usage: dict, image_bytes: int, succeeded: bool) -> 
     }))
 
 def analyze_image(image_data: bytes, image_format: str) -> dict:
-
-    image_data = resize_image_if_needed(image_data, image_format)
+    # Trust the file content, not the Content-Type the client sent (image_format is only a hint).
+    image_format = validate_image(image_data)
+    try:
+        image_data = resize_image_if_needed(image_data, image_format)
+    except Exception:  # corrupt or truncated pixel data
+        raise InvalidImageError("Image could not be decoded.") from None
     
     bedrock_client = boto3.client(
         "bedrock-runtime",

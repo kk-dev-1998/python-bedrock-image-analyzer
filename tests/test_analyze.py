@@ -172,3 +172,105 @@ def test_parse_detail_too_long():
     }'''
     with pytest.raises(ValueError, match="detail must be 50 characters or fewer"):
         parse_and_validate_response(invalid_json)
+
+# --- error responses and image validation (security hardening) ---
+
+import json
+from app import bedrock
+
+SECRET = "SECRET-TEXT-READ-FROM-IMAGE"
+
+
+def _converse_with_text(text: str) -> dict:
+    return {"output": {"message": {"content": [{"text": text}]}}}
+
+
+def _post(image_bytes: bytes, content_type: str):
+    return client.post("/analyze", files={"file": ("upload", image_bytes, content_type)})
+
+
+def test_internal_error_does_not_leak_exception_message():
+    with patch("app.bedrock.boto3.client") as mock_boto3:
+        mock_boto3.return_value.converse.side_effect = Exception(
+            "User: arn:aws:sts::123456789012:assumed-role/secret-role is not authorized"
+        )
+        response = _post(make_dummy_image_bytes("JPEG"), "image/jpeg")
+    assert response.status_code == 500
+    assert "123456789012" not in response.text
+    assert "secret-role" not in response.text
+
+
+def test_rejected_model_output_is_not_echoed_to_the_client():
+    too_long = json.dumps({
+        "name_of_item": "Mug", "brand": "NA", "color": "White",
+        "serial_number": "NA", "detail": SECRET * 3,
+    })
+    with patch("app.bedrock.boto3.client") as mock_boto3:
+        mock_boto3.return_value.converse.return_value = _converse_with_text(too_long)
+        response = _post(make_dummy_image_bytes("JPEG"), "image/jpeg")
+    assert response.status_code == 422
+    assert response.json()["error_code"] == "INVALID_JSON"
+    assert SECRET not in response.text
+
+
+def test_request_validation_error_lists_fields_only():
+    response = client.post("/analyze", data={"file": SECRET})  # a text field instead of a file upload
+    assert response.status_code == 422
+    assert response.json()["error_code"] == "VALIDATION_FAILED"
+    assert "file" in response.json()["error_message"]
+    assert SECRET not in response.text
+
+
+def test_tiff_labelled_as_png_is_rejected_by_content():
+    with patch("app.bedrock.boto3.client") as mock_boto3:
+        response = _post(make_dummy_image_bytes("TIFF"), "image/png")
+        assert mock_boto3.return_value.converse.call_count == 0
+    assert response.status_code == 400
+    assert response.json()["error_code"] == "INVALID_IMAGE"
+
+
+def test_garbage_bytes_labelled_as_jpeg_are_rejected():
+    with patch("app.bedrock.boto3.client") as mock_boto3:
+        response = _post(b"this is not an image", "image/jpeg")
+        assert mock_boto3.return_value.converse.call_count == 0
+    assert response.status_code == 400
+    assert response.json()["error_code"] == "INVALID_IMAGE"
+
+
+def test_truncated_image_is_rejected_not_a_500():
+    truncated = make_dummy_image_bytes("PNG", size=(200, 200))[:-80]
+    with patch("app.bedrock.boto3.client") as mock_boto3:
+        # larger than TARGET_MAX_DIMENSION would be resized (decoded); force the decode path
+        with patch.object(bedrock, "TARGET_MAX_DIMENSION", 50):
+            response = _post(truncated, "image/png")
+        assert mock_boto3.return_value.converse.call_count == 0
+    assert response.status_code == 400
+    assert response.json()["error_code"] == "INVALID_IMAGE"
+
+
+def test_image_with_too_many_pixels_is_rejected_before_decoding():
+    with patch("app.bedrock.boto3.client") as mock_boto3, patch.object(bedrock, "MAX_PIXELS", 50):
+        response = _post(make_dummy_image_bytes("PNG", size=(10, 10)), "image/png")  # 100 px > 50
+        assert mock_boto3.return_value.converse.call_count == 0
+    assert response.status_code == 400
+    assert response.json()["error_code"] == "INVALID_IMAGE"
+
+
+def test_image_with_too_long_side_is_rejected():
+    with patch("app.bedrock.boto3.client"), patch.object(bedrock, "MAX_DIMENSION", 5):
+        response = _post(make_dummy_image_bytes("PNG", size=(10, 2)), "image/png")
+    assert response.status_code == 400
+    assert response.json()["error_code"] == "INVALID_IMAGE"
+
+
+def test_format_sent_to_bedrock_comes_from_the_content_not_the_header():
+    valid = json.dumps({
+        "name_of_item": "Mug", "brand": "NA", "color": "White",
+        "serial_number": "NA", "detail": "NA",
+    })
+    with patch("app.bedrock.boto3.client") as mock_boto3:
+        mock_boto3.return_value.converse.return_value = _converse_with_text(valid)
+        response = _post(make_dummy_image_bytes("PNG"), "image/jpeg")  # PNG bytes, labelled JPEG
+        sent = mock_boto3.return_value.converse.call_args.kwargs["messages"][0]["content"][1]["image"]
+    assert response.status_code == 200
+    assert sent["format"] == "png"

@@ -124,3 +124,21 @@ def test_missing_usage_in_response_counts_as_zero(client):
     result = bedrock.analyze_image(_png_bytes(), "png")
     assert result["usage"]["input_tokens"] == 0
     assert result["usage"]["attempts"] == 1
+
+
+def test_logs_do_not_contain_model_output(client, caplog):
+    secret = "SECRET-TEXT-READ-FROM-IMAGE"
+    too_long = {**VALID, "detail": secret * 3}
+    client.converse.side_effect = [
+        _converse_response(too_long), _converse_response(too_long),
+        _converse_response(f"not json {secret}"), _converse_response(f"not json {secret}"),
+    ]
+    with caplog.at_level("DEBUG"):
+        with pytest.raises(ValueError) as validation_error:
+            bedrock.analyze_image(_png_bytes(), "png")
+        with pytest.raises(ValueError) as json_error:
+            bedrock.analyze_image(_png_bytes(), "png")
+    assert secret not in caplog.text
+    assert secret not in str(validation_error.value)
+    assert secret not in str(json_error.value)
+    assert "detail" in str(validation_error.value)  # the failing field is still reported
