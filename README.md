@@ -135,6 +135,8 @@ Every category passed 3/3 except small_in_background (2/3) and low_quality (2/3)
 - A small black earbud charging case without earbuds visible was answered as "power adapter" in 5 of 9 runs. I kept the expectation as is instead of accepting the wrong answer.
 - スロットリング(`ThrottlingException`)の原因はモデルではなく、連続してAPIを呼んだことでした。スクリプトに `--sleep` を追加しました。
 - Throttling (`ThrottlingException`) came from firing calls back to back, not from the model. The script now has `--sleep`.
+- コスト: 1ケースあたり約$0.0027(Claude Haiku 4.5 JPプロファイル、1,000リクエストで約$2.7)。入力の画像が大半を占め、出力は約60〜70トークンです。`detail` の再試行が、入力トークンの約2割を占めました(10ケースを1回実行した結果)。単価は変わりうるため、`evaluation/cost.py` に確認日を記録しています。
+- Cost: about $0.0027 per case (Claude Haiku 4.5, JP profile; about $2.7 per 1,000 requests). The input image dominates; output is about 60-70 tokens. Retries for the `detail` rule accounted for about 20% of input tokens (one run of 10 cases). Prices change, so `evaluation/cost.py` records the date they were checked.
 
 ### Limitations
 - サンプリングは `topP: 0.8` のみで制御しています(Claude Haiku 4.5 は `topP` と `temperature` の両方を同時には指定できず、どちらか一方のみ受け付けるため、`temperature` は未指定です)。実行ごとに結果がばらつきます。1回の実行は30呼び出しと少数なので、1〜2ケースの差はノイズとして扱ってください。

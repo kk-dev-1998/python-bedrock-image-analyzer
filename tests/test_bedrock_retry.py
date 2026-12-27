@@ -70,3 +70,57 @@ def test_api_errors_are_not_retried_here(client):
     with pytest.raises(RuntimeError):
         bedrock.analyze_image(_png_bytes(), "png")
     assert client.converse.call_count == 1
+
+
+def _with_usage(response: dict, input_tokens: int, output_tokens: int, latency_ms: int = 100) -> dict:
+    response["usage"] = {
+        "inputTokens": input_tokens,
+        "outputTokens": output_tokens,
+        "totalTokens": input_tokens + output_tokens,
+    }
+    response["metrics"] = {"latencyMs": latency_ms}
+    return response
+
+
+def test_usage_is_returned_and_logged(client, caplog):
+    client.converse.return_value = _with_usage(_converse_response(VALID), 1500, 60)
+    with caplog.at_level("INFO", logger="app.bedrock"):
+        result = bedrock.analyze_image(_png_bytes(), "png")
+    assert result["usage"] == {
+        "input_tokens": 1500, "output_tokens": 60, "total_tokens": 1560,
+        "latency_ms": 100, "attempts": 1,
+    }
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("bedrock_usage"))
+    logged = json.loads(line.removeprefix("bedrock_usage "))
+    assert logged["input_tokens"] == 1500 and logged["succeeded"] is True
+    assert "Mug" not in line  # the model output must not be logged
+
+
+def test_usage_adds_up_over_a_retry(client):
+    client.converse.side_effect = [
+        _with_usage(_converse_response(TOO_LONG), 1500, 70, 200),
+        _with_usage(_converse_response(VALID), 1500, 60, 150),
+    ]
+    result = bedrock.analyze_image(_png_bytes(), "png")
+    assert result["usage"]["input_tokens"] == 3000
+    assert result["usage"]["output_tokens"] == 130
+    assert result["usage"]["latency_ms"] == 350
+    assert result["usage"]["attempts"] == 2
+
+
+def test_failed_request_still_reports_billed_usage(client):
+    client.converse.side_effect = [
+        _with_usage(_converse_response(TOO_LONG), 1500, 70),
+        _with_usage(_converse_response(TOO_LONG), 1500, 70),
+    ]
+    with pytest.raises(ValueError) as error:
+        bedrock.analyze_image(_png_bytes(), "png")
+    assert error.value.usage["input_tokens"] == 3000
+    assert error.value.usage["attempts"] == 2
+
+
+def test_missing_usage_in_response_counts_as_zero(client):
+    client.converse.return_value = _converse_response(VALID)  # no "usage" key
+    result = bedrock.analyze_image(_png_bytes(), "png")
+    assert result["usage"]["input_tokens"] == 0
+    assert result["usage"]["attempts"] == 1

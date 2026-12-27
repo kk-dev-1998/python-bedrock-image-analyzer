@@ -67,7 +67,11 @@ def test_run_case_scores_output_without_calling_bedrock(tmp_path, monkeypatch):
     }
     monkeypatch.setattr(
         run_eval, "analyze_image",
-        lambda data, fmt: {"success": True, "analysis": analysis, "model_used": "test-model"},
+        lambda data, fmt: {
+            "success": True, "analysis": analysis, "model_used": "test-model",
+            "usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110,
+                      "latency_ms": 50, "attempts": 1},
+        },
     )
 
     case = {
@@ -76,6 +80,8 @@ def test_run_case_scores_output_without_calling_bedrock(tmp_path, monkeypatch):
     }
     result = run_eval.run_case(case, base_dir=tmp_path)
 
+    assert result["usage"]["input_tokens"] == 100
+    assert result["cost_usd"] is None  # "test-model" has no known price
     assert result["error"] is None
     assert all(result["fields"].values())
 
@@ -146,3 +152,28 @@ def test_run_case_records_error_for_escaping_image_path(tmp_path, monkeypatch):
     assert "escapes" in result["error"]
     assert result["fields"] == {"brand": False}
     assert not called  # Bedrock must not be called
+
+
+def test_run_case_keeps_billed_usage_when_output_is_rejected(tmp_path, monkeypatch):
+    buffer = io.BytesIO()
+    Image.new("RGB", (10, 10)).save(buffer, format="JPEG")
+    (tmp_path / "images").mkdir()
+    (tmp_path / "images" / "x.jpg").write_bytes(buffer.getvalue())
+
+    def rejected(data, fmt):
+        error = ValueError("Response validation failed")
+        error.usage = {"input_tokens": 3000, "output_tokens": 140, "total_tokens": 3140,
+                       "latency_ms": 400, "attempts": 2}
+        error.model_id = "jp.anthropic.claude-haiku-4-5-20251001-v1:0"
+        raise error
+
+    monkeypatch.setattr(run_eval, "analyze_image", rejected)
+    case = {
+        "id": "c1", "category": "low_quality", "image": "images/x.jpg",
+        "expected": {"name_of_item": ["mug"]},
+    }
+    result = run_eval.run_case(case, base_dir=tmp_path)
+
+    assert result["error"] is not None
+    assert result["usage"]["attempts"] == 2
+    assert result["cost_usd"] == pytest.approx((3000 * 1.10 + 140 * 5.50) / 1_000_000)

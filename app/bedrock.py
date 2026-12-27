@@ -62,7 +62,25 @@ def parse_and_validate_response(response_text: str) -> ImageAnalysisResult:
     except Exception as e:
         logger.error(f"Validation error: {e}")
         raise ValueError(f"Response validation failed: {str(e)}")
-  
+
+
+def add_usage(total: dict, response: dict) -> None:
+    """Add one Converse response's token usage and latency to the running total."""
+    usage = response.get("usage", {})
+    total["input_tokens"] += usage.get("inputTokens", 0)
+    total["output_tokens"] += usage.get("outputTokens", 0)
+    total["total_tokens"] += usage.get("totalTokens", 0)
+    total["latency_ms"] += response.get("metrics", {}).get("latencyMs", 0)
+    total["attempts"] += 1
+
+def log_usage(model_id: str, usage: dict, image_bytes: int, succeeded: bool) -> None:
+    """Log one structured line per request (token counts only: no image data, no model output)."""
+    logger.info("bedrock_usage %s", json.dumps({
+        "model_id": model_id,
+        "image_bytes": image_bytes,
+        "succeeded": succeeded,
+        **usage,
+    }))
 
 def analyze_image(image_data: bytes, image_format: str) -> dict:
 
@@ -101,23 +119,30 @@ def analyze_image(image_data: bytes, image_format: str) -> dict:
 
     # The model occasionally breaks the output contract (e.g. "detail" over 50 chars).
     # Retry once so a one-off format slip does not surface as an error to the caller.
+    usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "latency_ms": 0, "attempts": 0}
     for attempt in range(1, MAX_ATTEMPTS + 1):
         response = bedrock_client.converse(
             modelId = model_id,
             messages = messages,
             inferenceConfig = inference_config
         )
+        add_usage(usage, response)  # every attempt is billed, including rejected ones
         clean_text = clean_response_text(response["output"]["message"]["content"][0]["text"])
         try:
             validated_result = parse_and_validate_response(clean_text)
             break
         except ValueError as e:
             if attempt == MAX_ATTEMPTS:
+                log_usage(model_id, usage, len(image_data), succeeded=False)
+                # Rejected attempts are still billed: let the caller (e.g. the evaluation) see them.
+                e.usage, e.model_id = usage, model_id
                 raise
             logger.warning(f"Output rejected (attempt {attempt}/{MAX_ATTEMPTS}), retrying: {e}")
 
+    log_usage(model_id, usage, len(image_data), succeeded=True)
     return {
         "success": True,
         "analysis": validated_result,
-        "model_used": model_id
+        "model_used": model_id,
+        "usage": usage
     }

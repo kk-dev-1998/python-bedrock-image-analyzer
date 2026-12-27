@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.bedrock import analyze_image
+from evaluation.cost import estimate_cost_usd, summarize_cost
 from evaluation.scoring import SCORED_FIELDS, score_case, summarize
 
 BASE_DIR = Path(__file__).parent
@@ -58,6 +59,8 @@ def run_case(case: dict, base_dir: Path = BASE_DIR) -> dict:
         "image": case["image"],
         "output": None,
         "model_used": None,
+        "usage": None,
+        "cost_usd": None,
         "error": None,
     }
 
@@ -69,8 +72,14 @@ def run_case(case: dict, base_dir: Path = BASE_DIR) -> dict:
         )
         result["output"] = response["analysis"].model_dump()
         result["model_used"] = response["model_used"]
+        result["usage"] = response["usage"]
+        result["cost_usd"] = estimate_cost_usd(result["model_used"], result["usage"])
     except Exception as e:  # one failure must not abort the whole run
         result["error"] = f"{type(e).__name__}: {e}"
+        # A rejected output was still billed; analyze_image attaches its usage to the error.
+        result["usage"] = getattr(e, "usage", None)
+        result["model_used"] = getattr(e, "model_id", None)
+        result["cost_usd"] = estimate_cost_usd(result["model_used"], result["usage"])
     result["latency_sec"] = round(time.perf_counter() - started, 2)
 
     if result["error"]:
@@ -79,6 +88,18 @@ def run_case(case: dict, base_dir: Path = BASE_DIR) -> dict:
     else:
         result["fields"] = score_case(result["output"], expected)
     return result
+
+
+def print_cost(cost: dict) -> None:
+    if not cost["cases"]:
+        return
+    print(f"\ncost (estimated, prices as of {cost['prices_as_of']}):")
+    print(f"  tokens: {cost['input_tokens']} in / {cost['output_tokens']} out")
+    print(f"  API calls: {cost['api_calls']} ({cost['retries']} retries)")
+    if cost["cost_usd"] is None:
+        print("  no price known for this model (see evaluation/cost.py)")
+    else:
+        print(f"  total: ${cost['cost_usd']:.4f}  per case: ${cost['cost_usd_per_case']:.5f}")
 
 
 def print_summary(summary: dict, results: list[dict], cases: dict) -> None:
@@ -145,7 +166,9 @@ def main() -> None:
             print(f"{case['id']} run {run}: {status} ({result['latency_sec']}s)")
 
     summary = summarize(results)
+    summary["cost"] = summarize_cost(results)
     print_summary(summary, results, cases_by_id)
+    print_cost(summary["cost"])
 
     args.out.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
