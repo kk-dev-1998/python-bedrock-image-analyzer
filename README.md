@@ -34,6 +34,8 @@ Built with FASTAPI, It analyzes the object in the image and return what is this 
 - Dependabot PRs run the test suite and `pip-audit` before merge; major updates that conflict with pinned dependencies (e.g. python-dateutil 3 vs botocore) are ignored until upstream supports them.
 - Snyk: リポジトリをSnykにインポートし(依存関係、Dockerfile、コード解析)、2次チェックとしてダッシュボードからスキャンしています。Snykによるプルリクエストのチェックは有効にしていません。
 - Snyk: the repository is imported into Snyk (dependencies, Dockerfile, code analysis) and scanned from its dashboard as a second opinion. Pull request checks from Snyk are not enabled.
+- 既知の脆弱性の除外: Pillow 13.0.0 の勧告 GHSA-rr9w-vmjp-9cg9(`ImageMath` の整数除算でクラッシュ。細工したTIFFで再現)は、修正版が未公開のため、`--ignore-vuln` で除外しています。このアプリは `Image.open` と `resize` だけを使い、`ImageMath` は使わず、アップロードもJPEG/PNG/WebPに限定しているため、到達しません。修正版が公開されたら、除外を外します。
+- Known advisory ignored: Pillow 13.0.0 advisory GHSA-rr9w-vmjp-9cg9 (`ImageMath` integer division crash, reproducible with a crafted TIFF) is excluded with `--ignore-vuln` because no fixed release exists yet. The app only uses `Image.open` and `resize`, never `ImageMath`, and accepts only JPEG/PNG/WebP uploads, so the code path is not reachable. The exclusion will be removed once a fixed release is published.
 
 ## Getting Started
 
